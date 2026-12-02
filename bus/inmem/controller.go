@@ -8,6 +8,7 @@ import (
 
 	"github.com/aperturerobotics/controllerbus/bus"
 	"github.com/aperturerobotics/controllerbus/controller"
+	"github.com/sirupsen/logrus"
 )
 
 // releaseWarningInterval bounds the interval between cleanup diagnostics.
@@ -82,7 +83,11 @@ waitForExecute:
 		case <-c.executeDone:
 			break waitForExecute
 		case <-ticker.C:
-			b.le.WithField("controller", c.ctrl).Warn("waiting for controller Execute to return")
+			info := c.ctrl.GetControllerInfo()
+			b.le.WithFields(logrus.Fields{
+				"controller-id":      info.GetId(),
+				"controller-version": info.GetVersion(),
+			}).Warn("waiting for controller Execute to return")
 		}
 	}
 

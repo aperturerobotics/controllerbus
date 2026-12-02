@@ -24,6 +24,7 @@ type lifecycleController struct {
 	handleFn    func(context.Context, directive.Instance) ([]directive.Resolver, error)
 	closeCalls  atomic.Int32
 	handleCalls atomic.Int32
+	info        *cbcontroller.Info
 }
 
 func (c *lifecycleController) Execute(ctx context.Context) error {
@@ -49,7 +50,7 @@ func (c *lifecycleController) HandleDirective(ctx context.Context, di directive.
 	return c.handleFn(ctx, di)
 }
 
-func (c *lifecycleController) GetControllerInfo() *cbcontroller.Info { return nil }
+func (c *lifecycleController) GetControllerInfo() *cbcontroller.Info { return c.info }
 
 type trackingDirectiveController struct {
 	directive.Controller
@@ -335,11 +336,14 @@ func TestAddControllerReleaseWarnsWhileExecuteIsStuck(t *testing.T) {
 		executionStarted := make(chan struct{})
 		allowExecuteReturn := make(chan struct{})
 		releaseReturned := make(chan struct{})
-		ctrl := &lifecycleController{executeFn: func(context.Context) error {
-			close(executionStarted)
-			<-allowExecuteReturn
-			return nil
-		}}
+		ctrl := &lifecycleController{
+			info: &cbcontroller.Info{Id: "test/stuck-execute", Version: "1.2.3"},
+			executeFn: func(context.Context) error {
+				close(executionStarted)
+				<-allowExecuteReturn
+				return nil
+			},
+		}
 
 		release, err := b.AddController(t.Context(), ctrl, nil)
 		if err != nil {
@@ -370,8 +374,8 @@ func TestAddControllerReleaseWarnsWhileExecuteIsStuck(t *testing.T) {
 			if entry.Message != "waiting for controller Execute to return" {
 				t.Fatalf("entry %d message = %q", i, entry.Message)
 			}
-			if entry.Data["controller"] != ctrl {
-				t.Fatalf("entry %d controller = %v, want attached controller", i, entry.Data["controller"])
+			if entry.Data["controller-id"] != "test/stuck-execute" || entry.Data["controller-version"] != "1.2.3" {
+				t.Fatalf("entry %d controller = %v@%v, want test/stuck-execute@1.2.3", i, entry.Data["controller-id"], entry.Data["controller-version"])
 			}
 		}
 		select {
