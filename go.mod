@@ -3,7 +3,7 @@ module github.com/aperturerobotics/controllerbus
 go 1.27.0
 
 require (
-	github.com/aperturerobotics/cli v1.1.0 // latest
+	github.com/aperturerobotics/cli v1.2.0 // latest
 	github.com/aperturerobotics/common v0.36.5 // latest
 	github.com/aperturerobotics/fastjson v0.1.2-0.20260705010846-94f343f5bb34
 	github.com/aperturerobotics/fsnotify v1.9.1-0.20261007093243-45a75ed654f0
@@ -32,7 +32,7 @@ require (
 	github.com/libp2p/go-yamux/v5 v5.1.0 // indirect
 	github.com/stretchr/testify v1.12.1 // indirect
 	github.com/tetratelabs/wazero v1.12.0 // indirect
-	github.com/xrash/smetrics v0.0.0-20250705151800-55b8f293f342 // indirect
+	github.com/xrash/smetrics v0.0.0-20261013231157-39c47d93efba // indirect
 	golang.org/x/sync v0.24.0 // indirect
 	golang.org/x/sys v0.49.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
