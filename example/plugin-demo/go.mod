@@ -2,13 +2,13 @@ module github.com/aperturerobotics/controllerbus/example/plugin-demo
 
 go 1.27.0
 
-toolchain go1.27.3
+toolchain go1.27.5
 
 replace github.com/aperturerobotics/controllerbus => ../..
 
 require (
 	github.com/aperturerobotics/controllerbus v0.53.5 // master
-	github.com/aperturerobotics/protobuf-go-lite v0.19.1-0.20261018054529-f60c4d2691ea // latest
+	github.com/aperturerobotics/protobuf-go-lite v0.20.0 // latest
 	github.com/pkg/errors v0.9.1
 	github.com/sirupsen/logrus v1.10.2
 )
