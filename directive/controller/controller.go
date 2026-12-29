@@ -255,8 +255,9 @@ func (c *Controller) removeHandlerLocked(hnd *handler) bool {
 	c.hnd[idx], c.hnd[last] = c.hnd[last], nil
 	c.hnd = c.hnd[:last]
 
-	// Retire it, so no pending call attaches resolvers, and cancel its resolvers.
-	hnd.retire(c.dir)
+	// Snapshot c.dir before retiring because resolver removal callbacks can
+	// release directives and compact c.dir while c.mtx is temporarily dropped.
+	hnd.retire(slices.Clone(c.dir))
 	return true
 }
 

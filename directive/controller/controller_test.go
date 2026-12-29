@@ -507,3 +507,53 @@ func BenchmarkAddValue(b *testing.B) {
 		})
 	}
 }
+
+// TestRemoveHandlerSnapshotSurvivesDirectiveRemoval verifies that retiring a
+// handler whose value-removed callback releases a directive neither panics on
+// cleared c.dir slots nor skips canceling resolvers on remaining directives.
+func TestRemoveHandlerSnapshotSurvivesDirectiveRemoval(t *testing.T) {
+	ctx := t.Context()
+	ctrl := NewController(ctx, newBenchLogger())
+
+	// Register one handler that emits a value for every directive and tracks cancellations.
+	canceled := make(chan struct{}, 2)
+	ready := make(chan struct{}, 2)
+	removeHnd, err := ctrl.AddHandler(directive.NewFuncHandler(func(context.Context, directive.Instance) ([]directive.Resolver, error) {
+		return directive.R(directive.NewFuncResolver(func(rctx context.Context, h directive.ResolverHandler) error {
+			h.AddValue("v")
+			ready <- struct{}{}
+			<-rctx.Done()
+			canceled <- struct{}{}
+			return nil
+		}), nil)
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Add two directives; removing the value on the first releases its reference immediately.
+	var ref1 directive.Reference
+	ref1Handler := directive.NewTypedCallbackHandler[string](nil, func(string) {
+		if ref1 != nil {
+			ref1.Release()
+		}
+	}, nil)
+	_, ref1, err = ctrl.AddDirective(ctx, &directive_mock.MockDirective{}, ref1Handler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ref2, err := ctrl.AddDirective(ctx, &directive_mock.MockDirective{}, noopRefHandler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ref2.Release()
+
+	// Wait until both resolvers have emitted their values before removing the handler.
+	<-ready
+	<-ready
+
+	// Retire the handler and confirm both resolvers receive cancellation without panicking.
+	removeHnd()
+	<-canceled
+	<-canceled
+}
