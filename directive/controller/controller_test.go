@@ -533,11 +533,11 @@ func TestRemoveHandlerSnapshotSurvivesDirectiveRemoval(t *testing.T) {
 
 	// Add two directives; removing the value on the first releases its reference immediately.
 	var ref1 directive.Reference
-	ref1Handler := directive.NewTypedCallbackHandler[string](nil, func(string) {
+	ref1Handler := directive.NewTypedCallbackHandler[string](nil, func(directive.TypedAttachedValue[string]) {
 		if ref1 != nil {
 			ref1.Release()
 		}
-	}, nil)
+	}, nil, nil)
 	_, ref1, err = ctrl.AddDirective(ctx, &directive_mock.MockDirective{}, ref1Handler)
 	if err != nil {
 		t.Fatal(err)
