@@ -2,11 +2,14 @@ package controller
 
 import (
 	"context"
+	"io"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/aperturerobotics/controllerbus/directive"
 	directive_mock "github.com/aperturerobotics/controllerbus/directive/mock"
+	"github.com/sirupsen/logrus"
 )
 
 // TestRemovedHandlerRejectsPendingResolvers pauses a handler until removal
@@ -246,5 +249,261 @@ func TestStateCallbackCapturesConcurrentValueChange(t *testing.T) {
 	// The dispatcher must deliver the second snapshot without another mutation.
 	if latest != 2 {
 		t.Fatalf("state observer retained %d values after two publications", latest)
+	}
+}
+
+// TestDebugLoggerDisabledSkipsDebugVals requires AddDirective and removal to
+// skip GetDebugVals and ident formatting when debug logging is disabled.
+func TestDebugLoggerDisabledSkipsDebugVals(t *testing.T) {
+	// Add and release a debuggable directive under an Info-level logger.
+	ctx := t.Context()
+	ctrl := NewController(ctx, newBenchLogger())
+	debugCalls := 0
+	dir := &equivBenchDirective{name: "debug-skip", key: "k", debugCalls: &debugCalls}
+	_, ref, err := ctrl.AddDirective(ctx, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref.Release()
+
+	// Neither add nor removal should inspect debug values with Info logging.
+	if debugCalls != 0 {
+		t.Fatalf("GetDebugVals called %d times with debug logging off", debugCalls)
+	}
+}
+
+// TestDirectiveBucketsEquivalenceAndSupersede checks that dirByName stays in
+// sync with c.dir across deduplication, superseding, reentrant adds, and
+// final removal.
+func TestDirectiveBucketsEquivalenceAndSupersede(t *testing.T) {
+	// Add two distinct names and one colliding name with a distinct key.
+	ctx := t.Context()
+	ctrl := NewController(ctx, newBenchLogger())
+	diA1, refA1, err := ctrl.AddDirective(ctx, &equivBenchDirective{name: "alpha", key: "1", version: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, refA2, err := ctrl.AddDirective(ctx, &equivBenchDirective{name: "alpha", key: "2", version: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, refB1, err := ctrl.AddDirective(ctx, &equivBenchDirective{name: "beta", key: "1", version: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Deduplicate an equivalent directive with the same name and key.
+	diA1Dup, refA1Dup, err := ctrl.AddDirective(ctx, &equivBenchDirective{name: "alpha", key: "1", version: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diA1Dup != diA1 {
+		t.Fatal("equivalent directive created a second instance")
+	}
+	refA1Dup.Release()
+
+	// Supersede alpha/1 while its dispose callback adds alpha/3 in the same bucket.
+	var refA3 directive.Reference
+	var disposed bool
+	diA1.AddDisposeCallback(func() {
+		disposed = true
+		var addErr error
+		_, refA3, addErr = ctrl.AddDirective(ctx, &equivBenchDirective{name: "alpha", key: "3", version: 1}, nil)
+		if addErr != nil {
+			t.Error(addErr)
+		}
+	})
+	diA1New, refA1New, err := ctrl.AddDirective(ctx, &equivBenchDirective{name: "alpha", key: "1", version: 2}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !disposed || diA1New == diA1 {
+		t.Fatal("superseding directive did not dispose and replace the prior instance")
+	}
+	refA1.Release()
+
+	// Verify both indexes hold alpha/2, alpha/1(v2), alpha/3, and beta/1.
+	ctrl.mtx.Lock()
+	totalDir := len(ctrl.dir)
+	alphaBucket := len(ctrl.dirByName["alpha"])
+	betaBucket := len(ctrl.dirByName["beta"])
+	ctrl.mtx.Unlock()
+	if totalDir != 4 || alphaBucket != 3 || betaBucket != 1 {
+		t.Fatalf("unexpected index counts: dir=%d alpha=%d beta=%d", totalDir, alphaBucket, betaBucket)
+	}
+
+	// Release all remaining references and verify empty buckets are deleted.
+	refA1New.Release()
+	refA2.Release()
+	refA3.Release()
+	refB1.Release()
+	ctrl.mtx.Lock()
+	defer ctrl.mtx.Unlock()
+	if len(ctrl.dir) != 0 || len(ctrl.dirByName) != 0 {
+		t.Fatalf("indexes not empty after release: dir=%d dirByName=%d", len(ctrl.dir), len(ctrl.dirByName))
+	}
+}
+
+// equivBenchDirective is a directive with a configurable name, key, and version
+// that tracks calls to GetDebugVals for logger-guard checks.
+type equivBenchDirective struct {
+	name       string
+	key        string
+	version    int
+	debugCalls *int
+}
+
+func (d *equivBenchDirective) Validate() error { return nil }
+
+func (d *equivBenchDirective) GetValueOptions() directive.ValueOptions {
+	return directive.ValueOptions{}
+}
+
+func (d *equivBenchDirective) GetName() string { return d.name }
+
+func (d *equivBenchDirective) GetDebugVals() directive.DebugValues {
+	if d.debugCalls != nil {
+		*d.debugCalls++
+	}
+	return directive.DebugValues{"key": {d.key}}
+}
+
+func (d *equivBenchDirective) IsEquivalent(other directive.Directive) bool {
+	o, ok := other.(*equivBenchDirective)
+	return ok && o.name == d.name && o.key == d.key
+}
+
+func (d *equivBenchDirective) Superceeds(other directive.Directive) bool {
+	o, ok := other.(*equivBenchDirective)
+	return ok && d.version > o.version
+}
+
+// noopRefHandler ignores all reference notifications.
+type noopRefHandler struct{}
+
+func (noopRefHandler) HandleValueAdded(directive.Instance, directive.AttachedValue)   {}
+func (noopRefHandler) HandleValueRemoved(directive.Instance, directive.AttachedValue) {}
+func (noopRefHandler) HandleInstanceDisposed(directive.Instance)                      {}
+
+func newBenchLogger() *logrus.Entry {
+	l := logrus.New()
+	l.SetOutput(io.Discard)
+	l.SetLevel(logrus.InfoLevel)
+	return logrus.NewEntry(l)
+}
+
+// BenchmarkAddDirectiveScaling compares equivalence lookup and add/remove cost
+// across 100 and 1,000 active distinct directives with Info-level logging.
+func BenchmarkAddDirectiveScaling(b *testing.B) {
+	for _, n := range []int{100, 1000} {
+		b.Run("n="+strconv.Itoa(n)+"/hit", func(b *testing.B) {
+			ctx := b.Context()
+			ctrl := NewController(ctx, newBenchLogger())
+			refs := make([]directive.Reference, n)
+			var lastDir *equivBenchDirective
+			for i := range n {
+				d := &equivBenchDirective{
+					name: "dir-" + strconv.Itoa(i),
+					key:  "k",
+				}
+				_, ref, err := ctrl.AddDirective(ctx, d, nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				refs[i] = ref
+				lastDir = d
+			}
+			defer func() {
+				for _, ref := range refs {
+					ref.Release()
+				}
+			}()
+			target := &equivBenchDirective{name: lastDir.name, key: lastDir.key}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				_, ref, err := ctrl.AddDirective(ctx, target, nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				ref.Release()
+			}
+		})
+
+		b.Run("n="+strconv.Itoa(n)+"/miss", func(b *testing.B) {
+			ctx := b.Context()
+			ctrl := NewController(ctx, newBenchLogger())
+			refs := make([]directive.Reference, n)
+			for i := range n {
+				d := &equivBenchDirective{
+					name: "dir-" + strconv.Itoa(i),
+					key:  "k",
+				}
+				_, ref, err := ctrl.AddDirective(ctx, d, nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				refs[i] = ref
+			}
+			defer func() {
+				for _, ref := range refs {
+					ref.Release()
+				}
+			}()
+			target := &equivBenchDirective{name: "probe-dir", key: "k"}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				_, ref, err := ctrl.AddDirective(ctx, target, nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				ref.Release()
+			}
+		})
+	}
+}
+
+// BenchmarkAddValue measures AddValue and RemoveValue overhead with 1 and 4
+// live reference handlers.
+func BenchmarkAddValue(b *testing.B) {
+	for _, numRefs := range []int{1, 4} {
+		b.Run("refs="+strconv.Itoa(numRefs), func(b *testing.B) {
+			ctx := b.Context()
+			ctrl := NewController(ctx, newBenchLogger())
+			handlers := make(chan directive.ResolverHandler, 1)
+			removeHnd, err := ctrl.AddHandler(directive.NewFuncHandler(func(context.Context, directive.Instance) ([]directive.Resolver, error) {
+				return directive.R(directive.NewFuncResolver(func(rctx context.Context, h directive.ResolverHandler) error {
+					handlers <- h
+					<-rctx.Done()
+					return rctx.Err()
+				}), nil)
+			}))
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer removeHnd()
+
+			di, firstRef, err := ctrl.AddDirective(ctx, &directive_mock.MockDirective{}, noopRefHandler{})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer firstRef.Release()
+			for range numRefs - 1 {
+				ref := di.AddReference(ctx, noopRefHandler{}, false)
+				defer ref.Release()
+			}
+			rh := <-handlers
+			var val any = "payload"
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				vid, ok := rh.AddValue(val)
+				if !ok {
+					b.Fatal("value rejected")
+				}
+				rh.RemoveValue(vid)
+			}
+		})
 	}
 }

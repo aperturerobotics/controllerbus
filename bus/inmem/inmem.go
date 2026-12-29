@@ -194,12 +194,13 @@ func (b *Bus) attachController(
 	}
 	attached := newAttachedCtrl(c, rel, cancel, cb)
 
+	// Record the attached controller and wake watchers.
 	b.mtx.Lock()
 	b.controllers = append(b.controllers, attached)
 	b.mtx.Unlock()
-	b.bcast.HoldLock(func(broadcast func(), getWaitCh func() <-chan struct{}) {
-		broadcast()
-	})
+	locked := b.bcast.Lock()
+	locked.Broadcast()
+	locked.Unlock()
 	return attached, nil
 }
 
@@ -217,6 +218,7 @@ func (b *Bus) findController(c controller.Controller) *attachedCtrl {
 
 // detachController removes directive handling while retaining the closing lifetime.
 func (b *Bus) detachController(attached *attachedCtrl) {
+	// Mark the attachment detached once under the bus mutex.
 	b.mtx.Lock()
 	if attached.detached {
 		b.mtx.Unlock()
@@ -224,10 +226,12 @@ func (b *Bus) detachController(attached *attachedCtrl) {
 	}
 	attached.detached = true
 	b.mtx.Unlock()
+
+	// Remove the directive handler outside the mutex and wake watchers.
 	attached.rel()
-	b.bcast.HoldLock(func(broadcast func(), getWaitCh func() <-chan struct{}) {
-		broadcast()
-	})
+	locked := b.bcast.Lock()
+	locked.Broadcast()
+	locked.Unlock()
 }
 
 // forgetController drops a lifetime only after its cleanup and callback complete.

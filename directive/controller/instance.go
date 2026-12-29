@@ -164,7 +164,10 @@ func (i *directiveInstance) getResolverErrsLocked() []error {
 	return errs
 }
 
-// directiveStateSnapshot is a snapshot of the state for a StateCallback
+// maxRetainedRefCbsCap limits the cleared callback queue slice kept per instance.
+const maxRetainedRefCbsCap = 64
+
+// directiveStateSnapshot is a snapshot of the state for a StateCallback.
 type directiveStateSnapshot struct {
 	set          bool // set to false if not populated
 	idle         bool
@@ -172,26 +175,76 @@ type directiveStateSnapshot struct {
 	attachedVals []directive.AttachedValue
 }
 
+// callbackEventKind selects which typed callback payload a callbackEvent carries.
+type callbackEventKind uint8
+
+const (
+	// callbackFunc invokes a plain function callback.
+	callbackFunc callbackEventKind = iota
+	// callbackValueAdded invokes HandleValueAdded on refHandler.
+	callbackValueAdded
+	// callbackValueRemoved invokes HandleValueRemoved if removedRef is still live.
+	callbackValueRemoved
+	// callbackInstanceDisposed invokes HandleInstanceDisposed on refHandler.
+	callbackInstanceDisposed
+	// callbackIdle invokes an IdleCallback with state.idle and state.errs.
+	callbackIdle
+	// callbackState invokes a StateCallback with state.
+	callbackState
+)
+
 // callbackEvent is a queued callback to call while c.mtx is unlocked.
 type callbackEvent struct {
-	fn         func()
+	// kind selects which fields below are read by call.
+	kind callbackEventKind
+	// fn is the plain callback for callbackFunc.
+	fn func()
+	// refHandler receives value-added and instance-disposed events.
+	refHandler directive.ReferenceHandler
+	// removedRef is checked for release before delivering callbackValueRemoved.
 	removedRef *dirRef
-	removedVal *value
+	// val is the attached value for callbackValueAdded and callbackValueRemoved.
+	val *value
+	// idleCb receives callbackIdle events.
+	idleCb directive.IdleCallback
+	// stateCb receives callbackState events.
+	stateCb directive.StateCallback
+	// state carries the snapshot for callbackIdle and callbackState events.
+	state directiveStateSnapshot
 }
 
-// call calls the callback event.
+// call invokes the callback event with c.mtx unlocked.
 func (e callbackEvent) call(i *directiveInstance) {
-	if e.fn != nil {
-		e.fn()
-		return
+	switch e.kind {
+	case callbackFunc:
+		if e.fn != nil {
+			e.fn()
+		}
+	case callbackValueAdded:
+		if e.refHandler != nil && e.val != nil {
+			e.refHandler.HandleValueAdded(i, e.val)
+		}
+	case callbackValueRemoved:
+		if e.removedRef == nil || e.val == nil {
+			return
+		}
+		if e.removedRef.released.Load() || e.removedRef.h == nil {
+			return
+		}
+		e.removedRef.h.HandleValueRemoved(i, e.val)
+	case callbackInstanceDisposed:
+		if e.refHandler != nil {
+			e.refHandler.HandleInstanceDisposed(i)
+		}
+	case callbackIdle:
+		if e.idleCb != nil {
+			e.idleCb(e.state.idle, e.state.errs)
+		}
+	case callbackState:
+		if e.stateCb != nil {
+			e.stateCb(e.state.idle, e.state.errs, e.state.attachedVals)
+		}
 	}
-	if e.removedRef == nil || e.removedVal == nil {
-		return
-	}
-	if e.removedRef.released.Load() || e.removedRef.h == nil {
-		return
-	}
-	e.removedRef.h.HandleValueRemoved(i, e.removedVal)
 }
 
 // getDirectiveStateSnapshotLocked returns the latest snapshot or populates it if empty.
@@ -241,18 +294,18 @@ func (i *directiveInstance) maybeCallStateChanged() {
 	// Populate current state snapshot
 	i.populateDirectiveStateSnapshotLocked()
 
-	// Call callbacks
-	var cbs []func()
+	// Enqueue typed state events for live observers and drain them unlocked.
+	snapshot := i.stateChangedSnapshot
 	for _, stateCb := range i.stateChanged {
 		if !stateCb.released.Load() && stateCb.cb != nil {
-			stateCbFn := stateCb.cb
-			snapshot := i.stateChangedSnapshot
-			cbs = append(cbs, func() {
-				stateCbFn(snapshot.idle, snapshot.errs, snapshot.attachedVals)
+			i.refCbs = append(i.refCbs, callbackEvent{
+				kind:    callbackState,
+				stateCb: stateCb.cb,
+				state:   snapshot,
 			})
 		}
 	}
-	i.callCallbacksLocked(cbs...)
+	i.flushCallbackEventsLocked()
 }
 
 // getResolverAttachedValsLocked returns the list of values while c.mtx is locked.
@@ -295,9 +348,11 @@ func (i *directiveInstance) addReferenceLocked(origin directive.Origin, cb direc
 	if i.released.Load() {
 		ref.released.Store(true)
 		if ref.h != nil {
-			i.callCallbacksLocked(func() {
-				ref.h.HandleInstanceDisposed(i)
+			i.refCbs = append(i.refCbs, callbackEvent{
+				kind:       callbackInstanceDisposed,
+				refHandler: ref.h,
 			})
+			i.flushCallbackEventsLocked()
 		}
 		return ref
 	}
@@ -311,24 +366,25 @@ func (i *directiveInstance) addReferenceLocked(origin directive.Origin, cb direc
 		i.refs = append(i.refs, ref)
 	}
 
-	// Collect the current values for the new reference.
-	var cbs []func()
-	if cb != nil {
-		for _, res := range i.res {
-			for _, val := range res.vals {
-				cbs = append(cbs, func() {
-					cb.HandleValueAdded(i, val)
-				})
-			}
-		}
-	}
-
 	// Keep the directive alive when its first strong reference arrives.
 	if !weakRef && (firstRef || firstNonWeakRef) {
 		i.handleReferencedLocked()
 	}
 	i.c.broadcastLocked()
-	i.callCallbacksLocked(cbs...)
+
+	// Enqueue existing values for the new reference without per-value closures.
+	if cb != nil {
+		for _, res := range i.res {
+			for _, val := range res.vals {
+				i.refCbs = append(i.refCbs, callbackEvent{
+					kind:       callbackValueAdded,
+					refHandler: cb,
+					val:        val,
+				})
+			}
+		}
+		i.flushCallbackEventsLocked()
+	}
 	return ref
 }
 
@@ -398,7 +454,7 @@ func (i *directiveInstance) handleUnreferencedLocked() {
 	disposeDur := i.valueOpts.UnrefDisposeDur
 	disposeEmptyImmediate := i.valueOpts.UnrefDisposeEmptyImmediate
 	if disposeDur == 0 || (disposeEmptyImmediate && !i.anyValuesLocked()) {
-		i.removeLocked(-1)
+		i.removeLocked()
 	} else if i.destroyTimer == nil {
 		var destroyTimer *time.Timer
 		destroyTimer = time.AfterFunc(disposeDur, func() {
@@ -408,7 +464,7 @@ func (i *directiveInstance) handleUnreferencedLocked() {
 			i.c.mtx.Lock()
 			if !i.released.Load() && destroyTimer == i.destroyTimer {
 				i.destroyTimer = nil
-				i.removeLocked(-1)
+				i.removeLocked()
 			}
 			i.c.mtx.Unlock()
 		})
@@ -506,16 +562,16 @@ func (i *directiveInstance) notifyIdleCallbacksLocked() {
 	// Capture the idle state and resolver errors for every observer.
 	idle := i.ready && i.idle
 	errs := i.getResolverErrsLocked()
-	var cbs []func()
 	for _, idleCb := range i.idles {
 		if !idleCb.released.Load() && idleCb.cb != nil {
-			idleCbFn := idleCb.cb
-			cbs = append(cbs, func() {
-				idleCbFn(idle, errs)
+			i.refCbs = append(i.refCbs, callbackEvent{
+				kind:   callbackIdle,
+				idleCb: idleCb.cb,
+				state:  directiveStateSnapshot{idle: idle, errs: errs},
 			})
 		}
 	}
-	i.callCallbacksLocked(cbs...)
+	i.flushCallbackEventsLocked()
 }
 
 // removeReleaseCallbackLocked removes a release callback while i.c.mtx is locked.
@@ -554,15 +610,16 @@ func (i *directiveInstance) addValueLocked(res *resolver, val directive.Value) (
 	i.stateChangedSnapshot = directiveStateSnapshot{} // mark state as changed
 
 	// Notify live references before updating the directive cap.
-	var cbs []func()
 	for _, ref := range i.refs {
 		if !ref.released.Load() && ref.h != nil {
-			cbs = append(cbs, func() {
-				ref.h.HandleValueAdded(i, v)
+			i.refCbs = append(i.refCbs, callbackEvent{
+				kind:       callbackValueAdded,
+				refHandler: ref.h,
+				val:        v,
 			})
 		}
 	}
-	i.callCallbacksLocked(cbs...)
+	i.flushCallbackEventsLocked()
 	i.checkFullLocked()
 
 	return vid, true
@@ -674,23 +731,29 @@ func (i *directiveInstance) onValuesRemovedLocked(vals ...*value) {
 	defer i.deferCheckStateChanged()()
 	i.stateChangedSnapshot = directiveStateSnapshot{} // mark state as changed
 
-	// Collect removal callbacks and reference events in their existing order.
-	var cbs []callbackEvent
+	// Enqueue removal callbacks and reference events in their existing order.
 	for _, val := range vals {
 		for _, removedCallback := range val.removeCallbacks {
 			if !removedCallback.released.Swap(true) && removedCallback.cb != nil {
-				cbs = append(cbs, callbackEvent{fn: removedCallback.cb})
+				i.refCbs = append(i.refCbs, callbackEvent{
+					kind: callbackFunc,
+					fn:   removedCallback.cb,
+				})
 			}
 		}
 		val.removeCallbacks = nil
 
 		for _, ref := range i.refs {
 			if !ref.released.Load() && ref.h != nil {
-				cbs = append(cbs, callbackEvent{removedRef: ref, removedVal: val})
+				i.refCbs = append(i.refCbs, callbackEvent{
+					kind:       callbackValueRemoved,
+					removedRef: ref,
+					val:        val,
+				})
 			}
 		}
 	}
-	i.callCallbackEventsLocked(cbs...)
+	i.flushCallbackEventsLocked()
 	i.checkFullLocked()
 }
 
@@ -734,9 +797,12 @@ func (i *directiveInstance) AddIdleCallback(cb directive.IdleCallback) func() {
 	errs := i.getResolverErrsLocked()
 
 	// Publish the initial state through the existing callback queue.
-	i.callCallbacksLocked(func() {
-		cb(isIdle, errs)
+	i.refCbs = append(i.refCbs, callbackEvent{
+		kind:   callbackIdle,
+		idleCb: cb,
+		state:  directiveStateSnapshot{idle: isIdle, errs: errs},
 	})
+	i.flushCallbackEventsLocked()
 
 	return func() {
 		if !cbCtr.released.Swap(true) {
@@ -762,9 +828,12 @@ func (i *directiveInstance) AddStateCallback(cb directive.StateCallback) func() 
 	stateSnapshot := i.getDirectiveStateSnapshotLocked()
 
 	// Publish the initial state through the existing callback queue.
-	i.callCallbacksLocked(func() {
-		cb(stateSnapshot.idle, stateSnapshot.errs, stateSnapshot.attachedVals)
+	i.refCbs = append(i.refCbs, callbackEvent{
+		kind:    callbackState,
+		stateCb: cb,
+		state:   stateSnapshot,
 	})
+	i.flushCallbackEventsLocked()
 
 	return func() {
 		if !cbCtr.released.Swap(true) {
@@ -780,7 +849,7 @@ func (i *directiveInstance) Close() {
 	i.c.mtx.Lock()
 	defer i.c.mtx.Unlock()
 	if !i.released.Swap(true) {
-		i.removeLocked(-1)
+		i.removeLocked()
 	}
 }
 
@@ -803,7 +872,7 @@ func (i *directiveInstance) CloseIfUnreferenced(inclWeakRefs bool) bool {
 		hasRefs = !i.refs[len(i.refs)-1].weak
 	}
 	if !hasRefs && !i.released.Swap(true) {
-		i.removeLocked(-1)
+		i.removeLocked()
 	}
 	return i.released.Load()
 }
@@ -858,11 +927,9 @@ func (i *directiveInstance) attachStartResolverLocked(res *resolver) {
 	}
 }
 
-// removeLocked removes the directive instance while i.c.mtx is locked.
-// calls the directive removed callbacks
-// if diIdx != -1, uses the index as the one to remove.
-func (i *directiveInstance) removeLocked(diIdx int) {
-	// mark released
+// removeLocked removes the directive instance from the controller while c.mtx is locked.
+func (i *directiveInstance) removeLocked() {
+	// Mark the instance released and stop its context and disposal timer.
 	i.released.Store(true)
 	i.ctxCancel()
 	if i.destroyTimer != nil {
@@ -870,23 +937,38 @@ func (i *directiveInstance) removeLocked(diIdx int) {
 		i.destroyTimer = nil
 	}
 
-	// determine index in list (if necessary)
+	// Remove the instance from the ID-ordered directive slice.
+	diIdx := slices.Index(i.c.dir, i)
 	if diIdx < 0 {
-		diIdx = slices.Index(i.c.dir, i)
-		if diIdx < 0 {
-			// not found
-			return
+		return
+	}
+	if i.debugEnabled() {
+		i.logger().Debug("removed directive")
+	}
+	last := len(i.c.dir) - 1
+	copy(i.c.dir[diIdx:], i.c.dir[diIdx+1:])
+	i.c.dir[last] = nil
+	i.c.dir = i.c.dir[:last]
+
+	// Remove the instance from its name bucket and drop empty buckets.
+	name := i.dir.GetName()
+	if bucket := i.c.dirByName[name]; len(bucket) != 0 {
+		if bIdx := slices.Index(bucket, i); bIdx >= 0 {
+			bLast := len(bucket) - 1
+			bucket[bIdx] = bucket[bLast]
+			bucket[bLast] = nil
+			if bLast == 0 {
+				delete(i.c.dirByName, name)
+			} else {
+				i.c.dirByName[name] = bucket[:bLast]
+			}
 		}
 	}
 
-	// remove from list of instances
-	i.logger().Debug("removed directive")
-	i.c.dir = append(i.c.dir[:diIdx], i.c.dir[diIdx+1:]...)
-
-	// signal directive list changed
+	// Signal directive list watchers after updating both indexes.
 	i.c.broadcastLocked()
 
-	// Clear all idle callbacks
+	// Clear all idle callbacks before retiring resolvers.
 	for _, idle := range i.idles {
 		idle.released.Store(true)
 	}
@@ -898,22 +980,25 @@ func (i *directiveInstance) removeLocked(diIdx int) {
 		i.removeResolverLocked(resIdx, i.res[resIdx])
 	}
 
-	// Call directive release callbacks and ref release callbacks
-	var cbs []func()
+	// Queue directive dispose callbacks and reference disposal events.
 	for _, cb := range i.rels {
 		if !cb.released.Swap(true) && cb.cb != nil {
-			cbs = append(cbs, cb.cb)
+			i.refCbs = append(i.refCbs, callbackEvent{
+				kind: callbackFunc,
+				fn:   cb.cb,
+			})
 		}
 	}
 	for _, ref := range i.refs {
 		if !ref.released.Swap(true) && ref.h != nil {
-			cbs = append(cbs, func() {
-				ref.h.HandleInstanceDisposed(i)
+			i.refCbs = append(i.refCbs, callbackEvent{
+				kind:       callbackInstanceDisposed,
+				refHandler: ref.h,
 			})
 		}
 	}
 	i.rels = nil
-	i.callCallbacksLocked(cbs...)
+	i.flushCallbackEventsLocked()
 	i.refs = nil
 }
 
@@ -958,14 +1043,16 @@ func (i *directiveInstance) removeResolverLocked(resIdx int, rres *resolver) {
 	i.onValuesRemovedLocked(vals...)
 
 	// Notify resolver removal callbacks after removing its values.
-	var cbs []func()
 	for _, cb := range rres.rels {
 		if !cb.released.Swap(true) && cb.cb != nil {
-			cbs = append(cbs, cb.cb)
+			i.refCbs = append(i.refCbs, callbackEvent{
+				kind: callbackFunc,
+				fn:   cb.cb,
+			})
 		}
 	}
 	rres.rels = nil
-	i.callCallbacksLocked(cbs...)
+	i.flushCallbackEventsLocked()
 
 	// Publish a changed error list even if the idle state stays the same.
 	i.handleIdleStateLocked()
@@ -974,47 +1061,46 @@ func (i *directiveInstance) removeResolverLocked(resIdx int, rres *resolver) {
 	}
 }
 
-// callCallbacksLocked calls the refsCbs list or adds to queue
-func (i *directiveInstance) callCallbacksLocked(cbs ...func()) {
-	events := make([]callbackEvent, 0, len(cbs))
-	for _, cb := range cbs {
-		if cb != nil {
-			events = append(events, callbackEvent{fn: cb})
-		}
+// flushCallbackEventsLocked drains queued callback events with c.mtx unlocked.
+// If another dispatcher is already draining the queue, the caller returns and
+// lets that dispatcher deliver the newly appended events in FIFO order.
+func (i *directiveInstance) flushCallbackEventsLocked() {
+	// Skip when already dispatching or when no events are queued.
+	if i.callingRefCbs || len(i.refCbs) == 0 {
+		return
 	}
-	i.callCallbackEventsLocked(events...)
-}
 
-// callCallbackEventsLocked calls the refsCbs list or adds to queue.
-func (i *directiveInstance) callCallbackEventsLocked(cbs ...callbackEvent) {
-	// Queue callback events and allow the current dispatcher to drain them.
-	if len(cbs)+len(i.refCbs) == 0 {
-		return
-	}
-	i.refCbs = append(i.refCbs, cbs...)
-	if i.callingRefCbs {
-		return
-	}
+	// Drain batches while preserving FIFO order for reentrant enqueues.
 	i.callingRefCbs = true
-	cbs = i.refCbs
-	i.refCbs = nil
-	for len(cbs) != 0 {
+	for len(i.refCbs) != 0 {
+		cbs := i.refCbs
+		i.refCbs = nil
 		i.c.mtx.Unlock()
 		for _, cb := range cbs {
-			func(cb callbackEvent) {
-				defer func() {
-					if rerr := recover(); rerr != nil {
-						_ = handlePanic(i.logger(), rerr)
-					}
-				}()
-				cb.call(i)
-			}(cb)
+			i.callCallbackEvent(cb)
 		}
+		clear(cbs)
 		i.c.mtx.Lock()
-		cbs = i.refCbs
-		i.refCbs = nil
+		if i.refCbs == nil {
+			// Reuse the cleared backing slice when no reentrant events arrived.
+			if cap(cbs) <= maxRetainedRefCbsCap {
+				i.refCbs = cbs[:0]
+			}
+			break
+		}
 	}
 	i.callingRefCbs = false
+}
+
+// callCallbackEvent invokes one queued callback event and recovers panics.
+func (i *directiveInstance) callCallbackEvent(cb callbackEvent) {
+	// Convert panics inside user callbacks into logged errors.
+	defer func() {
+		if rerr := recover(); rerr != nil {
+			_ = handlePanic(i.logger(), rerr)
+		}
+	}()
+	cb.call(i)
 }
 
 // handlePanic converts a panic error into a regular error
@@ -1027,6 +1113,11 @@ func handlePanic(le *logrus.Entry, panicErr any) error {
 	}
 	le.WithError(e).Error("callback panic")
 	return e
+}
+
+// debugEnabled reports whether debug logging is enabled for this instance.
+func (i *directiveInstance) debugEnabled() bool {
+	return i.c.le != nil && i.c.le.Logger != nil && i.c.le.Logger.IsLevelEnabled(logrus.DebugLevel)
 }
 
 // logger returns the logger for this instance

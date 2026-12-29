@@ -31,19 +31,18 @@ func (r *KeyedGetterResolver[K, V]) Resolve(ctx context.Context, handler Resolve
 	for {
 		_ = handler.ClearValues()
 
-		var waitCh <-chan struct{}
-		bcast.HoldLock(func(broadcast func(), getWaitCh func() <-chan struct{}) {
-			waitCh = getWaitCh()
-		})
+		locked := bcast.Lock()
+		waitCh := locked.WaitCh()
+		locked.Unlock()
 
 		var valID atomic.Uint32
 		val, relVal, err := r.getter(ctx, r.key, func() {
 			old := valID.Swap(0)
 			if old != 0 {
 				_, _ = handler.RemoveValue(old)
-				bcast.HoldLock(func(broadcast func(), getWaitCh func() <-chan struct{}) {
-					broadcast()
-				})
+				locked := bcast.Lock()
+				locked.Broadcast()
+				locked.Unlock()
 			}
 		})
 		if err != nil {

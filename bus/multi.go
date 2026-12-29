@@ -66,6 +66,7 @@ func ExecCollectValuesWithFilter[T directive.Value](
 	valDisposeCb func(),
 	filterCb func(val T) (bool, error),
 ) ([]T, directive.Instance, directive.Reference, error) {
+	// Ensure the disposal callback fires at most once.
 	var disposed atomic.Bool
 	valDisposeCallback := func() {
 		if !disposed.Swap(true) {
@@ -75,20 +76,21 @@ func ExecCollectValuesWithFilter[T directive.Value](
 		}
 	}
 
-	// bcast guards these variables
+	// Track collected values, errors, and idle state under bcast.
 	var bcast broadcast.Broadcast
-
 	var vals []T
 	var valIDs []uint32
 	var resErr error
 	var idle bool
 	var returned bool
 
+	// Add the directive and handle value and disposal callbacks.
 	di, ref, err := bus.AddDirective(
 		ctx,
 		dir,
 		NewCallbackHandler(
 			func(v directive.AttachedValue) {
+				// Ignore values that do not match the requested type.
 				val, valOk := v.GetValue().(T)
 				if !valOk {
 					return
@@ -98,12 +100,12 @@ func ExecCollectValuesWithFilter[T directive.Value](
 				if filterCb != nil {
 					ok, err := filterCb(val)
 					if err != nil {
-						bcast.HoldLock(func(broadcast func(), getWaitCh func() <-chan struct{}) {
-							if !returned && resErr == nil {
-								resErr = err
-								broadcast()
-							}
-						})
+						locked := bcast.Lock()
+						if !returned && resErr == nil {
+							resErr = err
+							locked.Broadcast()
+						}
+						locked.Unlock()
 						return
 					}
 					if !ok {
@@ -111,57 +113,60 @@ func ExecCollectValuesWithFilter[T directive.Value](
 					}
 				}
 
-				bcast.HoldLock(func(broadcast func(), getWaitCh func() <-chan struct{}) {
-					if !returned {
-						// we can append without re-allocating.
-						vals = append(vals, val)
-						valIDs = append(valIDs, v.GetValueID())
-						broadcast()
-					}
-				})
+				// Record the accepted value until the caller returns.
+				locked := bcast.Lock()
+				if !returned {
+					vals = append(vals, val)
+					valIDs = append(valIDs, v.GetValueID())
+					locked.Broadcast()
+				}
+				locked.Unlock()
 			},
 			func(v directive.AttachedValue) {
+				// Ignore removals that do not match the requested type.
 				_, valOk := v.GetValue().(T)
 				if !valOk {
 					return
 				}
+
+				// Remove the value before return or trigger disposal afterward.
 				var cb func()
-				bcast.HoldLock(func(broadcast func(), getWaitCh func() <-chan struct{}) {
-					id := v.GetValueID()
-					for i, valID := range valIDs {
-						if valID == id {
-							if returned {
-								cb = valDisposeCallback
-							} else {
-								// removing requires re-allocating.
-								valIDs = slices.Clone(valIDs)
-								valIDs[i] = valIDs[len(valIDs)-1]
-								valIDs = valIDs[:len(valIDs)-1]
-								vals = slices.Clone(vals)
-								vals[i] = vals[len(vals)-1]
-								var empty T
-								vals[len(vals)-1] = empty
-								vals = vals[:len(vals)-1]
-								broadcast()
-							}
-							break
+				locked := bcast.Lock()
+				id := v.GetValueID()
+				for i, valID := range valIDs {
+					if valID == id {
+						if returned {
+							cb = valDisposeCallback
+						} else {
+							valIDs = slices.Clone(valIDs)
+							valIDs[i] = valIDs[len(valIDs)-1]
+							valIDs = valIDs[:len(valIDs)-1]
+							vals = slices.Clone(vals)
+							vals[i] = vals[len(vals)-1]
+							var empty T
+							vals[len(vals)-1] = empty
+							vals = vals[:len(vals)-1]
+							locked.Broadcast()
 						}
+						break
 					}
-				})
+				}
+				locked.Unlock()
 				if cb != nil {
 					cb()
 				}
 			},
 			func() {
+				// Record disposal before return or notify the caller afterward.
 				var cb func()
-				bcast.HoldLock(func(broadcast func(), getWaitCh func() <-chan struct{}) {
-					if returned {
-						cb = valDisposeCallback
-					} else if resErr == nil {
-						resErr = directive.ErrDirectiveDisposed
-						broadcast()
-					}
-				})
+				locked := bcast.Lock()
+				if returned {
+					cb = valDisposeCallback
+				} else if resErr == nil {
+					resErr = directive.ErrDirectiveDisposed
+					locked.Broadcast()
+				}
+				locked.Unlock()
 				if cb != nil {
 					cb()
 				}
@@ -175,40 +180,41 @@ func ExecCollectValuesWithFilter[T directive.Value](
 		return nil, nil, nil, err
 	}
 
+	// Track idle transitions and resolver errors until returning.
 	defer di.AddIdleCallback(func(isIdle bool, errs []error) {
-		bcast.HoldLock(func(broadcast func(), getWaitCh func() <-chan struct{}) {
-			if idle != isIdle {
-				idle = isIdle
-				broadcast()
+		// Record idle state changes.
+		locked := bcast.Lock()
+		if idle != isIdle {
+			idle = isIdle
+			locked.Broadcast()
+		}
+
+		// Update resErr with the first active resolver error.
+		var currentErr error
+		for _, err := range errs {
+			if err != nil {
+				currentErr = err
+				break
 			}
-			// Update resErr with current error state
-			var currentErr error
-			for _, err := range errs {
-				if err != nil {
-					currentErr = err
-					break
-				}
-			}
-			if resErr != currentErr {
-				resErr = currentErr
-				broadcast()
-			}
-		})
+		}
+		if resErr != currentErr {
+			resErr = currentErr
+			locked.Broadcast()
+		}
+		locked.Unlock()
 	})()
 
+	// Wait until idle with enough values, an error, or context cancellation.
 	for {
-		var currVals []T
-		var currResErr error
-		var currIdle bool
-		var currRef directive.Reference
+		locked := bcast.Lock()
+		currVals, currResErr, currIdle, currRef := vals, resErr, idle, ref
+		returnVals := currResErr == nil && currIdle && (!waitOne || len(currVals) != 0)
+		returned = currResErr != nil || returnVals
 		var waitCh <-chan struct{}
-		var returnVals bool
-		bcast.HoldLock(func(broadcast func(), getWaitCh func() <-chan struct{}) {
-			currVals, currResErr, currIdle, currRef = vals, resErr, idle, ref
-			waitCh = getWaitCh()
-			returnVals = currResErr == nil && currIdle && (!waitOne || len(currVals) != 0)
-			returned = currResErr != nil || returnVals
-		})
+		if !returned {
+			waitCh = locked.WaitCh()
+		}
+		locked.Unlock()
 		if currResErr != nil {
 			currRef.Release()
 			return currVals, di, nil, currResErr
@@ -303,9 +309,8 @@ func ExecCollectValuesWatchWithFilter[T directive.Value](
 	errorCb func(err error),
 	filterCb func(val T) (bool, error),
 ) (directive.Instance, func(), error) {
-	// bcast guards these variables
+	// Track collected values, errors, and emit scheduling under bcast.
 	var bcast broadcast.Broadcast
-
 	var vals []T
 	var valIDs []uint32
 	var resErr []error
@@ -313,21 +318,13 @@ func ExecCollectValuesWatchWithFilter[T directive.Value](
 	var emittedOnce bool // Set to true after the first emit and never reset.
 	var pendingEmit bool
 
-	// scheduleEmitIfReady checks if an emit should be triggered now or deferred.
-	scheduleEmitIfReady := func(broadcast func()) {
-		// Emit immediately if we are not waiting for an initial idle, OR if the
-		// initial emit has already happened.
-		if !waitIdle || emittedOnce {
-			pendingEmit = true
-			broadcast()
-		}
-	}
-
+	// Add the directive and handle value, removal, and disposal callbacks.
 	di, ref, err := bus.AddDirective(
 		ctx,
 		dir,
 		NewCallbackHandler(
 			func(v directive.AttachedValue) { // Add handler
+				// Ignore values that do not match the requested type.
 				val, valOk := v.GetValue().(T)
 				if !valOk {
 					return
@@ -337,13 +334,13 @@ func ExecCollectValuesWatchWithFilter[T directive.Value](
 				if filterCb != nil {
 					ok, err := filterCb(val)
 					if err != nil {
-						bcast.HoldLock(func(broadcast func(), getWaitCh func() <-chan struct{}) {
-							if len(resErr) == 0 {
-								resErr = []error{err}
-								pendingEmit = true
-								broadcast()
-							}
-						})
+						locked := bcast.Lock()
+						if len(resErr) == 0 {
+							resErr = []error{err}
+							pendingEmit = true
+							locked.Broadcast()
+						}
+						locked.Unlock()
 						return
 					}
 					if !ok {
@@ -351,42 +348,52 @@ func ExecCollectValuesWatchWithFilter[T directive.Value](
 					}
 				}
 
-				bcast.HoldLock(func(broadcast func(), getWaitCh func() <-chan struct{}) {
-					vals = append(vals, val)
-					valIDs = append(valIDs, v.GetValueID())
-					scheduleEmitIfReady(broadcast)
-				})
+				// Append the accepted value and schedule an emit when ready.
+				locked := bcast.Lock()
+				vals = append(vals, val)
+				valIDs = append(valIDs, v.GetValueID())
+				if !waitIdle || emittedOnce {
+					pendingEmit = true
+					locked.Broadcast()
+				}
+				locked.Unlock()
 			},
 			func(v directive.AttachedValue) { // Remove handler
+				// Ignore removals that do not match the requested type.
 				_, valOk := v.GetValue().(T)
 				if !valOk {
 					return
 				}
-				bcast.HoldLock(func(broadcast func(), getWaitCh func() <-chan struct{}) {
-					id := v.GetValueID()
-					for i, valID := range valIDs {
-						if valID == id {
-							// In-place removal for efficiency.
-							valIDs[i] = valIDs[len(valIDs)-1]
-							valIDs = valIDs[:len(valIDs)-1]
-							vals[i] = vals[len(vals)-1]
-							var empty T
-							vals[len(vals)-1] = empty
-							vals = vals[:len(vals)-1]
-							scheduleEmitIfReady(broadcast)
-							break
+
+				// Remove the matching value and schedule an emit when ready.
+				locked := bcast.Lock()
+				id := v.GetValueID()
+				for i, valID := range valIDs {
+					if valID == id {
+						valIDs[i] = valIDs[len(valIDs)-1]
+						valIDs = valIDs[:len(valIDs)-1]
+						vals[i] = vals[len(vals)-1]
+						var empty T
+						vals[len(vals)-1] = empty
+						vals = vals[:len(vals)-1]
+						if !waitIdle || emittedOnce {
+							pendingEmit = true
+							locked.Broadcast()
 						}
+						break
 					}
-				})
+				}
+				locked.Unlock()
 			},
 			func() { // Dispose handler
-				bcast.HoldLock(func(broadcast func(), getWaitCh func() <-chan struct{}) {
-					if len(resErr) == 0 {
-						resErr = []error{directive.ErrDirectiveDisposed}
-						pendingEmit = true
-						broadcast()
-					}
-				})
+				// Record directive disposal if no resolver error is active.
+				locked := bcast.Lock()
+				if len(resErr) == 0 {
+					resErr = []error{directive.ErrDirectiveDisposed}
+					pendingEmit = true
+					locked.Broadcast()
+				}
+				locked.Unlock()
 			},
 		),
 	)
@@ -397,51 +404,51 @@ func ExecCollectValuesWatchWithFilter[T directive.Value](
 		return nil, nil, err
 	}
 
+	// Track idle transitions and resolver error changes.
 	relIdleCallback := di.AddIdleCallback(func(isIdle bool, errs []error) {
-		bcast.HoldLock(func(broadcast func(), getWaitCh func() <-chan struct{}) {
-			wasIdle := idle
-			idle = isIdle
+		// Record idle state before comparing resolver errors.
+		locked := bcast.Lock()
+		wasIdle := idle
+		idle = isIdle
 
-			// Update resErr with current error state and check if changed
-			if !errorsEqual(resErr, errs) {
-				resErr = slices.Clone(errs)
-				pendingEmit = true
-				broadcast()
-				return
-			}
+		// Update resErr with current error state and check if changed
+		if !errorsEqual(resErr, errs) {
+			resErr = slices.Clone(errs)
+			pendingEmit = true
+			locked.Broadcast()
+			locked.Unlock()
+			return
+		}
 
-			// If we just became idle and haven't emitted the initial set yet,
-			// trigger the emit now. This is the core of the waitIdle logic.
-			if !wasIdle && idle && !emittedOnce {
-				pendingEmit = true
-				broadcast()
-			}
-		})
+		// If we just became idle and haven't emitted the initial set yet,
+		// trigger the emit now. This is the core of the waitIdle logic.
+		if !wasIdle && idle && !emittedOnce {
+			pendingEmit = true
+			locked.Broadcast()
+		}
+		locked.Unlock()
 	})
 
 	// Goroutine to handle callbacks
 	go func() {
 		defer relIdleCallback()
 
+		// Drain pending snapshots until ctx ends or the callback fails.
 		for {
 			var currVals []T
 			var currErr []error
-			var shouldEmit bool
-			var waitCh <-chan struct{}
-
-			bcast.HoldLock(func(broadcast func(), getWaitCh func() <-chan struct{}) {
-				currErr = slices.Clone(resErr)
-				shouldEmit = pendingEmit
-				pendingEmit = false
-				waitCh = getWaitCh()
-
-				if shouldEmit {
-					// Mark that the emit has happened.
-					// This is the one and only place this flag is set.
-					emittedOnce = true
-					currVals = slices.Clone(vals)
-				}
-			})
+			locked := bcast.Lock()
+			currErr = slices.Clone(resErr)
+			shouldEmit := pendingEmit
+			pendingEmit = false
+			waitCh := locked.WaitCh()
+			if shouldEmit {
+				// Mark that the emit has happened.
+				// This is the one and only place this flag is set.
+				emittedOnce = true
+				currVals = slices.Clone(vals)
+			}
+			locked.Unlock()
 
 			if shouldEmit {
 				if err := callback(currErr, currVals); err != nil {

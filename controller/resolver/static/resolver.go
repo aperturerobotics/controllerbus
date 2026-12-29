@@ -50,29 +50,29 @@ func (r *Resolver) GetResolverVersion() controller.Version {
 
 // AddFactory adds a factory to the resolver.
 func (r *Resolver) AddFactory(factory controller.Factory) {
+	// Capture factory metadata before acquiring the broadcast lock.
 	configID := factory.GetConfigID()
 	version := factory.GetVersion()
 
-	r.bcast.HoldLock(func(broadcast func(), getWaitCh func() <-chan struct{}) {
-		existing, ok := r.factories[configID]
-		if ok {
-			existingVer := existing.GetVersion()
-			if existingVer.GTE(version) {
-				return
-			}
-		}
-
-		r.factories[configID] = factory
-		broadcast()
-	})
+	// Replace only when the new version exceeds any registered factory.
+	locked := r.bcast.Lock()
+	if existing, ok := r.factories[configID]; ok && existing.GetVersion().GTE(version) {
+		locked.Unlock()
+		return
+	}
+	r.factories[configID] = factory
+	locked.Broadcast()
+	locked.Unlock()
 }
 
 // GetFactories returns the factories associated w/ the resolver.
 func (r *Resolver) GetFactories() []controller.Factory {
-	var vals []controller.Factory
-	r.bcast.HoldLock(func(broadcast func(), getWaitCh func() <-chan struct{}) {
-		vals = slices.Collect(maps.Values(r.factories))
-	})
+	// Snapshot the registered factories under the broadcast lock.
+	locked := r.bcast.Lock()
+	vals := slices.Collect(maps.Values(r.factories))
+	locked.Unlock()
+
+	// Sort factories deterministically by config ID.
 	slices.SortFunc(vals, func(a, b controller.Factory) int {
 		return strings.Compare(a.GetConfigID(), b.GetConfigID())
 	})
@@ -80,20 +80,21 @@ func (r *Resolver) GetFactories() []controller.Factory {
 }
 
 // GetConfigCtorByID returns a config constructor matching the ID.
-// If none found, return nil, nil
+// If none found, return nil, nil.
 func (r *Resolver) GetConfigCtorByID(
 	ctx context.Context, id string,
 ) (config.Constructor, error) {
+	// Search registered factories for a matching config ID.
 	var ctor config.Constructor
-	r.bcast.HoldLock(func(broadcast func(), getWaitCh func() <-chan struct{}) {
-		for _, f := range r.factories {
-			cid := f.GetConfigID()
-			if cid == id {
-				ctor = NewConfigCtor(cid, f)
-				return
-			}
+	locked := r.bcast.Lock()
+	for _, f := range r.factories {
+		cid := f.GetConfigID()
+		if cid == id {
+			ctor = NewConfigCtor(cid, f)
+			break
 		}
-	})
+	}
+	locked.Unlock()
 	return ctor, nil
 }
 
@@ -103,10 +104,9 @@ func (r *Resolver) GetConfigCtorByID(
 func (r *Resolver) GetFactoryMatchingConfig(
 	ctx context.Context, c config.Config,
 ) (controller.Factory, error) {
-	var f controller.Factory
-	r.bcast.HoldLock(func(broadcast func(), getWaitCh func() <-chan struct{}) {
-		f = r.factories[c.GetConfigID()]
-	})
+	locked := r.bcast.Lock()
+	f := r.factories[c.GetConfigID()]
+	locked.Unlock()
 	return f, nil
 }
 
@@ -116,16 +116,14 @@ func (r *Resolver) GetFactoryMatchingConfig(
 func (r *Resolver) GetFactoryMatchingConfigWatch(
 	ctx context.Context, c config.Config,
 ) (controller.Factory, <-chan struct{}, error) {
-	var (
-		f      controller.Factory
-		waitCh <-chan struct{}
-	)
-	r.bcast.HoldLock(func(broadcast func(), getWaitCh func() <-chan struct{}) {
-		f = r.factories[c.GetConfigID()]
-		if f == nil {
-			waitCh = getWaitCh()
-		}
-	})
+	// Look up the factory and subscribe only when absent.
+	var waitCh <-chan struct{}
+	locked := r.bcast.Lock()
+	f := r.factories[c.GetConfigID()]
+	if f == nil {
+		waitCh = locked.WaitCh()
+	}
+	locked.Unlock()
 	return f, waitCh, nil
 }
 

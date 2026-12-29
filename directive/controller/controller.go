@@ -25,6 +25,9 @@ type Controller struct {
 	// dir contains the list of running directive instances
 	// sorted by ID
 	dir []*directiveInstance
+	// dirByName indexes active directive instances by dir.GetName()
+	// so equivalence lookups check only matching directive names.
+	dirByName map[string][]*directiveInstance
 	// hnd contains the list of attached handlers
 	hnd []*handler
 }
@@ -35,8 +38,9 @@ func NewController(ctx context.Context, le *logrus.Entry) *Controller {
 		le = logrus.New().WithField("component", "directive-controller")
 	}
 	return &Controller{
-		ctx: ctx,
-		le:  le,
+		ctx:       ctx,
+		le:        le,
+		dirByName: make(map[string][]*directiveInstance),
 	}
 }
 
@@ -93,28 +97,40 @@ func (c *Controller) AddDirective(
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
 
-	// Check if any equivalent directives exist, if applicable.
+	// Check if any equivalent directives exist in the same name bucket.
+	name := dir.GetName()
 	if eqDir, eqDirOk := dir.(directive.DirectiveWithEquiv); eqDirOk {
-		for diIdx, di := range c.dir {
-			if !di.released.Load() && eqDir.IsEquivalent(di.dir) {
-				// Directive is equivalent to di.
-				spDir, spDirOk := eqDir.(directive.DirectiveWithSuperceeds)
-				if spDirOk && spDir.Superceeds(di.dir) {
-					// Remove the other directive (superceed it)
-					di.removeLocked(diIdx)
-				} else {
-					// Add a reference to the other directive & return.
-					return di, di.addReferenceLocked(origin, ref, false), nil
-				}
+		spDir, spDirOk := eqDir.(directive.DirectiveWithSuperceeds)
+		for idx := 0; ; {
+			bucket := c.dirByName[name]
+			if idx >= len(bucket) {
+				break
 			}
+			di := bucket[idx]
+			if !di.released.Load() && eqDir.IsEquivalent(di.dir) {
+				if spDirOk && spDir.Superceeds(di.dir) {
+					// Restart from index 0 because removeLocked mutates the bucket and releases c.mtx.
+					di.removeLocked()
+					idx = 0
+					continue
+				}
+				return di, di.addReferenceLocked(origin, ref, false), nil
+			}
+			idx++
 		}
 	}
 
-	// Push the new directive to the list.
+	// Register the new directive in both the ordered list and the name bucket.
 	di, diRef := newDirectiveInstance(c, c.dirID, dir, origin, ref)
 	c.dirID++
-	di.logger().Debug("added directive")
+	if di.debugEnabled() {
+		di.logger().Debug("added directive")
+	}
 	c.dir = append(c.dir, di)
+	if c.dirByName == nil {
+		c.dirByName = make(map[string][]*directiveInstance)
+	}
+	c.dirByName[name] = append(c.dirByName[name], di)
 
 	// signal directive list changed
 	c.broadcastLocked()
