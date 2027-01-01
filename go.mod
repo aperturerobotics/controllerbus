@@ -4,20 +4,20 @@ go 1.27.0
 
 require (
 	github.com/aperturerobotics/cli v1.2.0 // latest
-	github.com/aperturerobotics/common v0.38.4 // latest
-	github.com/aperturerobotics/fastjson v0.1.2-0.20261024220211-b654d1d5b5aa
-	github.com/aperturerobotics/fsnotify v1.9.1-0.20261007093243-45a75ed654f0
+	github.com/aperturerobotics/common v0.39.0 // latest
+	github.com/aperturerobotics/fastjson v0.1.2-0.20261224034612-c76a9a78d167
+	github.com/aperturerobotics/fsnotify v1.9.1-0.20261120090407-765f22ccaa33
 	github.com/aperturerobotics/json-iterator-lite v1.1.0 // master
-	github.com/aperturerobotics/protobuf-go-lite v0.19.1-0.20261204193230-3c51edbb3592 // latest
-	github.com/aperturerobotics/starpc v0.52.7-0.20261229013021-45bc8fb92802 // latest
+	github.com/aperturerobotics/protobuf-go-lite v0.20.0 // latest
+	github.com/aperturerobotics/starpc v0.52.7-0.20261230013640-3c2f9e66e5a1 // latest
 	github.com/aperturerobotics/util v1.34.10-0.20261229012707-2a608f41c848 // latest
-	github.com/mr-tron/base58 v1.3.0
+	github.com/mr-tron/base58 v1.3.1
 	github.com/pkg/errors v0.9.1
-	github.com/sergi/go-diff v1.4.0
+	github.com/sergi/go-diff v1.4.5
 	github.com/sirupsen/logrus v1.10.2
-	github.com/zeebo/blake3 v0.2.4
-	golang.org/x/mod v0.43.0
-	golang.org/x/tools v0.52.0
+	github.com/zeebo/blake3 v0.3.0
+	golang.org/x/mod v0.44.0
+	golang.org/x/tools v0.54.0
 	mvdan.cc/gofumpt v0.12.0
 )
 
@@ -32,8 +32,8 @@ require (
 	github.com/libp2p/go-yamux/v5 v5.1.0 // indirect
 	github.com/tetratelabs/wazero v1.12.0 // indirect
 	github.com/xrash/smetrics v0.0.0-20261013231157-39c47d93efba // indirect
-	golang.org/x/sync v0.24.0 // indirect
-	golang.org/x/sys v0.49.0 // indirect
+	golang.org/x/sync v0.25.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
